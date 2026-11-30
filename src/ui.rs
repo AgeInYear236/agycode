@@ -1052,6 +1052,8 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled(" think  ", Style::default().fg(MUTED)),
         Span::styled("ctrl+o", Style::default().fg(ACCENT)),
         Span::styled(" tools  ", Style::default().fg(MUTED)),
+        Span::styled("f2", Style::default().fg(ACCENT)),
+        Span::styled(" account  ", Style::default().fg(MUTED)),
     ];
     if app.is_streaming {
         spans.push(Span::styled("esc", Style::default().fg(YELLOW)));
@@ -1067,6 +1069,11 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_modal(frame: &mut Frame, app: &App, area: Rect) {
+    if app.modal == ModalKind::Account {
+        draw_account_modal(frame, app, area);
+        return;
+    }
+
     if app.modal == ModalKind::ProxyEditor {
         let popup = centered_rect(60, 35, area);
         frame.render_widget(Clear, popup);
@@ -1117,6 +1124,7 @@ fn draw_modal(frame: &mut Frame, app: &App, area: Rect) {
                 "Switch Mode (default / auto / accept-edits / plan)".to_string(),
                 "Switch Effort (low / medium / high / xhigh / max)".to_string(),
                 "Resume Session".to_string(),
+                "Account & Limits (F2)".to_string(),
                 "Configure Proxy".to_string(),
                 "Toggle Skip Permissions".to_string(),
                 "Toggle Sidebar".to_string(),
@@ -1187,7 +1195,7 @@ fn draw_modal(frame: &mut Frame, app: &App, area: Rect) {
             frame.render_stateful_widget(List::new(list_items).block(block), popup, &mut state);
             return;
         }
-        ModalKind::ProxyEditor | ModalKind::None => return,
+        ModalKind::Account | ModalKind::ProxyEditor | ModalKind::None => return,
     };
 
     let list_items: Vec<ListItem> = items
@@ -1216,6 +1224,159 @@ fn draw_modal(frame: &mut Frame, app: &App, area: Rect) {
     let mut state = ListState::default();
     state.select(Some(app.modal_index.min(items.len().saturating_sub(1))));
     frame.render_stateful_widget(List::new(list_items).block(block), popup, &mut state);
+}
+
+fn draw_account_modal(frame: &mut Frame, app: &App, area: Rect) {
+    let popup = centered_rect(72, 72, area);
+    frame.render_widget(Clear, popup);
+
+    let outer = Block::default()
+        .title(" Account & Limits ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .style(Style::default().bg(BG_SURFACE));
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(5), // Active account + token stats
+            Constraint::Min(6),    // Model quotas
+            Constraint::Length(7), // Saved accounts list
+            Constraint::Length(1), // Key hints
+        ])
+        .split(inner);
+
+    let email = app
+        .account
+        .active_email
+        .as_deref()
+        .unwrap_or("(not logged in)");
+    let auth = app.account.auth_method.as_deref().unwrap_or("-");
+    let info_lines = vec![
+        Line::from(vec![
+            Span::styled("  Active:   ", Style::default().fg(MUTED)),
+            Span::styled(email, Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("  ({auth})"), Style::default().fg(MUTED)),
+        ]),
+        Line::from(vec![
+            Span::styled("  Session:  ", Style::default().fg(MUTED)),
+            Span::styled(format_tokens(app.total_tokens), Style::default().fg(TEXT_MAIN)),
+            Span::styled("   Today: ", Style::default().fg(MUTED)),
+            Span::styled(
+                format_tokens(app.usage_stats.today_tokens),
+                Style::default().fg(GREEN),
+            ),
+            Span::styled("   All-time: ", Style::default().fg(MUTED)),
+            Span::styled(
+                format_tokens(app.usage_stats.all_time_tokens),
+                Style::default().fg(TEXT_MAIN),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  MODEL QUOTAS",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(info_lines), sections[0]);
+
+    let mut quota_lines = Vec::new();
+    if app.account.loading_quota {
+        quota_lines.push(Line::from(Span::styled(
+            "  Fetching quotas...",
+            Style::default().fg(YELLOW),
+        )));
+    } else if let Some(ref err) = app.account.quota_error {
+        quota_lines.push(Line::from(Span::styled(
+            format!("  {err}"),
+            Style::default().fg(MUTED),
+        )));
+    } else if app.account.quotas.is_empty() {
+        quota_lines.push(Line::from(Span::styled(
+            "  No quota data (press r to refresh)",
+            Style::default().fg(MUTED),
+        )));
+    } else {
+        for q in &app.account.quotas {
+            let filled = ((q.remaining_pct / 10.0).round() as usize).min(10);
+            let bar = format!("[{}{}]", "█".repeat(filled), "░".repeat(10 - filled));
+            let color = if q.remaining_pct <= 15.0 {
+                RED
+            } else if q.remaining_pct <= 40.0 {
+                YELLOW
+            } else {
+                GREEN
+            };
+            quota_lines.push(Line::from(vec![
+                Span::styled(format!("  {:<28} ", q.name), Style::default().fg(TEXT_MAIN)),
+                Span::styled(format!("{bar} {:>3.0}%", q.remaining_pct), Style::default().fg(color)),
+                Span::styled(format!("  reset {}", q.reset_in), Style::default().fg(MUTED)),
+            ]));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(quota_lines).wrap(Wrap { trim: false }),
+        sections[1],
+    );
+
+    let accounts_block = Block::default()
+        .title(" Saved Accounts (Enter to switch) ")
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(BORDER_SUBTLE));
+    let acc_items: Vec<ListItem> = if app.account.saved_accounts.is_empty() {
+        vec![ListItem::new("  (no saved accounts — press s to save current)").style(Style::default().fg(MUTED))]
+    } else {
+        app.account
+            .saved_accounts
+            .iter()
+            .enumerate()
+            .map(|(i, acc)| {
+                let is_active = app.account.active_email.as_deref() == Some(acc.as_str());
+                let marker = if is_active { "●" } else { "○" };
+                let selected = i == app.modal_index;
+                let style = if selected {
+                    Style::default()
+                        .bg(ACCENT)
+                        .fg(BG_DARK)
+                        .add_modifier(Modifier::BOLD)
+                } else if is_active {
+                    Style::default().fg(GREEN)
+                } else {
+                    Style::default().fg(TEXT_MAIN)
+                };
+                ListItem::new(format!("  {marker} {acc}")).style(style)
+            })
+            .collect()
+    };
+    let mut state = ListState::default();
+    if !app.account.saved_accounts.is_empty() {
+        state.select(Some(
+            app.modal_index
+                .min(app.account.saved_accounts.len().saturating_sub(1)),
+        ));
+    }
+    frame.render_stateful_widget(
+        List::new(acc_items).block(accounts_block),
+        sections[2],
+        &mut state,
+    );
+
+    let hints = Line::from(vec![
+        Span::styled("  Enter", Style::default().fg(ACCENT)),
+        Span::styled(" switch  ", Style::default().fg(MUTED)),
+        Span::styled("r", Style::default().fg(ACCENT)),
+        Span::styled(" refresh  ", Style::default().fg(MUTED)),
+        Span::styled("s", Style::default().fg(ACCENT)),
+        Span::styled(" save  ", Style::default().fg(MUTED)),
+        Span::styled("n", Style::default().fg(ACCENT)),
+        Span::styled(" add new  ", Style::default().fg(MUTED)),
+        Span::styled("Esc", Style::default().fg(ACCENT)),
+        Span::styled(" close", Style::default().fg(MUTED)),
+    ]);
+    frame.render_widget(Paragraph::new(hints), sections[3]);
 }
 
 fn centered_horizontal(max_width: u16, r: Rect) -> Rect {

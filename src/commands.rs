@@ -27,6 +27,7 @@ const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     ("/continue", "Continue the most recent conversation"),
     ("/help", "Show available commands and shortcuts"),
     ("/status", "Show current session status"),
+    ("/account", "Manage account, token limits & switch accounts"),
     ("/cost", "Show token usage and cost"),
     ("/context", "Show current context window usage"),
     ("/mcp", "Manage MCP servers"),

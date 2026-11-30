@@ -1,3 +1,7 @@
+use crate::account::{
+    AccountState, UsageStats, list_saved_accounts, read_active_email, read_auth_method,
+    save_current_account,
+};
 use crate::agy::{
     AgyConfig, AgyEvent, ConversationSummary, UsageInfo, WorkspaceInfo, load_workspace_info,
 };
@@ -44,6 +48,7 @@ pub enum ModalKind {
     SessionPicker,
     ProxyEditor,
     PermissionPrompt,
+    Account,
 }
 
 pub struct App {
@@ -87,6 +92,9 @@ pub struct App {
     pub search_query: String,
     pub search_match_idx: usize,
     pub search_scroll_to_match: bool,
+    pub account: AccountState,
+    pub usage_stats: UsageStats,
+    pub trigger_account_login: bool,
 }
 
 impl App {
@@ -99,6 +107,16 @@ impl App {
             .count();
         let workspace_info = load_workspace_info(&config.cwd, skills_count);
         let proxy_input = config.proxy.clone().unwrap_or_default();
+        let _ = save_current_account();
+        let account = AccountState {
+            active_email: read_active_email(),
+            auth_method: read_auth_method(),
+            saved_accounts: list_saved_accounts(),
+            quotas: Vec::new(),
+            quota_error: None,
+            loading_quota: false,
+        };
+        let usage_stats = UsageStats::load();
         Self {
             config,
             messages: Vec::new(),
@@ -145,6 +163,9 @@ impl App {
             search_query: String::new(),
             search_match_idx: 0,
             search_scroll_to_match: false,
+            account,
+            usage_stats,
+            trigger_account_login: false,
         }
     }
 
@@ -407,6 +428,7 @@ impl App {
                 if let Some(u) = usage {
                     self.total_tokens = self.total_tokens.saturating_add(u.total_tokens);
                     self.context_tokens = u.input_tokens.saturating_add(u.cache_read_tokens);
+                    self.usage_stats.record(u.total_tokens);
                     self.last_usage = Some(u);
                 }
             }

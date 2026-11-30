@@ -1,7 +1,13 @@
+mod account;
 mod agy;
 mod app;
 mod commands;
 mod ui;
+
+use account::{
+    ModelQuota, fetch_account_quota, list_saved_accounts, read_active_email, read_auth_method,
+    save_current_account, switch_account,
+};
 
 use agy::{
     AgyConfig, AgyEvent, AgyProcess, ConversationSummary, add_permission_rule,
@@ -67,6 +73,9 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Resul
         let _ = conv_tx_init.send(convs);
     });
 
+    let (quota_tx, mut quota_rx) =
+        mpsc::unbounded_channel::<Result<Vec<ModelQuota>, String>>();
+
     let mut reader = EventStream::new();
     let mut tick_interval = tokio::time::interval(std::time::Duration::from_millis(80));
 
@@ -75,6 +84,12 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Resul
 
         if app.should_quit {
             break;
+        }
+
+        if app.trigger_account_login {
+            app.trigger_account_login = false;
+            run_interactive_agy_login(terminal, &mut app, &quota_tx)?;
+            continue;
         }
 
         tokio::select! {
@@ -86,7 +101,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Resul
             Some(Ok(event)) = reader.next() => {
                 match event {
                     Event::Key(key) => {
-                        handle_key(&mut app, key, &agy_tx, &conv_tx).await;
+                        handle_key(&mut app, key, &agy_tx, &conv_tx, &quota_tx).await;
                     }
                     Event::Mouse(mouse) => {
                         match mouse.kind {
@@ -117,9 +132,70 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Resul
             Some(convs) = conv_rx.recv() => {
                 app.conversations = convs;
             }
+            Some(res) = quota_rx.recv() => {
+                app.account.loading_quota = false;
+                match res {
+                    Ok(quotas) => {
+                        app.account.quotas = quotas;
+                        app.account.quota_error = None;
+                    }
+                    Err(e) => {
+                        app.account.quota_error = Some(e);
+                    }
+                }
+            }
         }
     }
 
+    Ok(())
+}
+
+fn spawn_quota_refresh(
+    app: &mut App,
+    quota_tx: &mpsc::UnboundedSender<Result<Vec<ModelQuota>, String>>,
+) {
+    app.account.loading_quota = true;
+    app.account.quota_error = None;
+    let proxy = app.config.proxy.clone();
+    let tx = quota_tx.clone();
+    tokio::spawn(async move {
+        let res = fetch_account_quota(proxy).await;
+        let _ = tx.send(res);
+    });
+}
+
+fn run_interactive_agy_login(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+    quota_tx: &mpsc::UnboundedSender<Result<Vec<ModelQuota>, String>>,
+) -> Result<()> {
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+
+    println!("Launching `agy` — use /logout and log in with another account, then /exit to return to agycode.");
+
+    let mut cmd = StdCommand::new("agy");
+    cmd.current_dir(&app.config.cwd);
+    if let Some(ref p) = app.config.proxy {
+        cmd.env("HTTP_PROXY", p)
+            .env("HTTPS_PROXY", p)
+            .env("ALL_PROXY", p)
+            .env("http_proxy", p)
+            .env("https_proxy", p)
+            .env("all_proxy", p);
+    }
+    let _ = cmd.status();
+
+    enable_raw_mode()?;
+    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+    terminal.clear()?;
+
+    let _ = save_current_account();
+    app.account.active_email = read_active_email();
+    app.account.auth_method = read_auth_method();
+    app.account.saved_accounts = list_saved_accounts();
+    spawn_quota_refresh(app, quota_tx);
     Ok(())
 }
 
@@ -128,6 +204,7 @@ async fn handle_key(
     key: KeyEvent,
     agy_tx: &mpsc::UnboundedSender<AgyEvent>,
     conv_tx: &mpsc::UnboundedSender<Vec<ConversationSummary>>,
+    quota_tx: &mpsc::UnboundedSender<Result<Vec<ModelQuota>, String>>,
 ) {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         app.cancel_active();
@@ -136,7 +213,7 @@ async fn handle_key(
     }
 
     if app.modal != ModalKind::None {
-        handle_modal_key(app, key, agy_tx);
+        handle_modal_key(app, key, agy_tx, quota_tx);
         return;
     }
 
@@ -196,6 +273,14 @@ async fn handle_key(
         }
         (KeyModifiers::CONTROL, KeyCode::Char('o')) => {
             app.show_tool_outputs = !app.show_tool_outputs;
+        }
+        (_, KeyCode::F(2)) => {
+            app.account.active_email = read_active_email();
+            app.account.auth_method = read_auth_method();
+            app.account.saved_accounts = list_saved_accounts();
+            app.modal = ModalKind::Account;
+            app.modal_index = 0;
+            spawn_quota_refresh(app, quota_tx);
         }
         (KeyModifiers::CONTROL, KeyCode::Char('l')) => {
             app.messages.clear();
@@ -259,7 +344,7 @@ async fn handle_key(
                 }
                 return;
             }
-            if handle_local_command(app, &text, conv_tx) {
+            if handle_local_command(app, &text, conv_tx, quota_tx) {
                 return;
             }
             if app.is_streaming {
@@ -363,6 +448,7 @@ fn handle_local_command(
     app: &mut App,
     text: &str,
     conv_tx: &mpsc::UnboundedSender<Vec<ConversationSummary>>,
+    quota_tx: &mpsc::UnboundedSender<Result<Vec<ModelQuota>, String>>,
 ) -> bool {
     let mut parts = text.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or("");
@@ -548,6 +634,15 @@ fn handle_local_command(
             }
             true
         }
+        "/account" => {
+            app.account.active_email = read_active_email();
+            app.account.auth_method = read_auth_method();
+            app.account.saved_accounts = list_saved_accounts();
+            app.modal = ModalKind::Account;
+            app.modal_index = 0;
+            spawn_quota_refresh(app, quota_tx);
+            true
+        }
         "/cost" | "/context" => {
             if let Some(ref u) = app.last_usage {
                 let msg = format!(
@@ -693,7 +788,61 @@ fn handle_modal_key(
     app: &mut App,
     key: KeyEvent,
     agy_tx: &mpsc::UnboundedSender<AgyEvent>,
+    quota_tx: &mpsc::UnboundedSender<Result<Vec<ModelQuota>, String>>,
 ) {
+    if app.modal == ModalKind::Account {
+        let max_len = app.account.saved_accounts.len().max(1);
+        match key.code {
+            KeyCode::Esc => app.modal = ModalKind::None,
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.modal_index = app.modal_index.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if app.modal_index + 1 < max_len {
+                    app.modal_index += 1;
+                }
+            }
+            KeyCode::Char('r') => {
+                spawn_quota_refresh(app, quota_tx);
+            }
+            KeyCode::Char('s') => {
+                if let Ok(Some(email)) = save_current_account() {
+                    app.account.saved_accounts = list_saved_accounts();
+                    app.messages.push(ChatItem::System(format!(
+                        "Saved account profile: {email}"
+                    )));
+                }
+            }
+            KeyCode::Char('n') => {
+                app.modal = ModalKind::None;
+                app.trigger_account_login = true;
+            }
+            KeyCode::Enter => {
+                if let Some(email) = app.account.saved_accounts.get(app.modal_index).cloned() {
+                    match switch_account(&email) {
+                        Ok(()) => {
+                            app.account.active_email = read_active_email();
+                            app.account.auth_method = read_auth_method();
+                            app.account.saved_accounts = list_saved_accounts();
+                            app.session_id = None;
+                            app.messages.push(ChatItem::System(format!(
+                                "Switched account to {email} (started fresh session)"
+                            )));
+                            spawn_quota_refresh(app, quota_tx);
+                        }
+                        Err(e) => {
+                            app.messages.push(ChatItem::Error(format!(
+                                "Failed to switch account: {e}"
+                            )));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
     if app.modal == ModalKind::ProxyEditor {
         let presets = [
             "http://127.0.0.1:40000",
@@ -733,13 +882,13 @@ fn handle_modal_key(
     }
 
     let max_len = match app.modal {
-        ModalKind::CommandPalette => 8,
+        ModalKind::CommandPalette => 9,
         ModalKind::ModelPicker => app.available_models.len().max(1),
         ModalKind::ModePicker => 4,
         ModalKind::EffortPicker => 5,
         ModalKind::SessionPicker => app.conversations.len().max(1),
         ModalKind::PermissionPrompt => 3,
-        ModalKind::ProxyEditor | ModalKind::None => 0,
+        ModalKind::Account | ModalKind::ProxyEditor | ModalKind::None => 0,
     };
 
     match key.code {
@@ -774,11 +923,19 @@ fn handle_modal_key(
                     app.modal_index = 0;
                 }
                 4 => {
+                    app.account.active_email = read_active_email();
+                    app.account.auth_method = read_auth_method();
+                    app.account.saved_accounts = list_saved_accounts();
+                    app.modal = ModalKind::Account;
+                    app.modal_index = 0;
+                    spawn_quota_refresh(app, quota_tx);
+                }
+                5 => {
                     app.proxy_input = app.config.proxy.clone().unwrap_or_default();
                     app.modal = ModalKind::ProxyEditor;
                     app.modal_index = 0;
                 }
-                5 => {
+                6 => {
                     app.config.skip_permissions = !app.config.skip_permissions;
                     app.config.save();
                     let state = if app.config.skip_permissions {
@@ -791,11 +948,11 @@ fn handle_modal_key(
                     )));
                     app.modal = ModalKind::None;
                 }
-                6 => {
+                7 => {
                     app.show_sidebar = !app.show_sidebar;
                     app.modal = ModalKind::None;
                 }
-                7 => {
+                8 => {
                     app.messages.clear();
                     app.scroll_offset = 0;
                     app.max_scroll = 0;
@@ -880,7 +1037,7 @@ fn handle_modal_key(
                     }
                 }
             }
-            ModalKind::ProxyEditor | ModalKind::None => {}
+            ModalKind::Account | ModalKind::ProxyEditor | ModalKind::None => {}
         },
         _ => {}
     }

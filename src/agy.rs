@@ -365,29 +365,12 @@ impl AgySession {
         tx: mpsc::UnboundedSender<AgyEvent>,
     ) -> Result<Self> {
         let mut cmd = Command::new("agy");
-        cmd.arg("--input-format")
-            .arg("stream-json")
-            .arg("--output-format")
-            .arg("stream-json")
-            .arg("--effort")
-            .arg(&config.effort)
+        cmd.arg("acp")
             .current_dir(&config.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        if config.mode != "default" {
-            cmd.arg("--mode").arg(&config.mode);
-        }
-        if let Some(ref model) = config.model {
-            cmd.arg("--model").arg(model);
-        }
-        if let Some(ref agent) = config.agent {
-            cmd.arg("--agent").arg(agent);
-        }
-        if config.skip_permissions || force_skip_permissions {
-            cmd.arg("--dangerously-skip-permissions");
-        }
         if let Some(ref proxy) = config.proxy {
             cmd.env("HTTP_PROXY", proxy)
                 .env("HTTPS_PROXY", proxy)
@@ -399,16 +382,13 @@ impl AgySession {
                 .env("npm_config_proxy", proxy)
                 .env("npm_config_https_proxy", proxy);
         }
-        if let Some(sid) = session_id {
-            cmd.arg("--conversation").arg(sid);
-        }
-        cmd.arg("-p").arg("");
 
-        let mut child = cmd.spawn().context("Failed to spawn `agy` process")?;
+        let mut child = cmd.spawn().context("Failed to spawn `agy acp` process")?;
         let mut stdin = child.stdin.take().context("Failed to open agy stdin")?;
         let stdout = child.stdout.take().context("Failed to open agy stdout")?;
         let stderr = child.stderr.take().context("Failed to open agy stderr")?;
 
+        let (user_tx, mut user_rx) = mpsc::unbounded_channel::<String>();
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
         let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -430,16 +410,13 @@ impl AgySession {
             }
         });
 
-        let tx_out = tx.clone();
+        let (stdout_tx, mut stdout_rx) = mpsc::unbounded_channel::<String>();
         let stdout_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = reader.next_line().await {
                 let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                for ev in parse_ndjson_line(trimmed) {
-                    let _ = tx_out.send(ev);
+                if !trimmed.is_empty() {
+                    let _ = stdout_tx.send(trimmed.to_string());
                 }
             }
         });
@@ -451,6 +428,274 @@ impl AgySession {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() && !trimmed.starts_with("warning:") {
                     let _ = tx_err.send(AgyEvent::Error(trimmed.to_string()));
+                }
+            }
+        });
+
+        let cwd_str = config.cwd.to_string_lossy().to_string();
+        let initial_sid = session_id.map(|s| s.to_string());
+        let model_cfg = config.model.clone();
+        let effort_cfg = config.effort.clone();
+        let mode_cfg = config.mode.clone();
+        let auto_approve = config.skip_permissions || force_skip_permissions;
+        let tx_coord = tx.clone();
+
+        tokio::spawn(async move {
+            let send_rpc = |val: Value| {
+                if let Ok(line) = serde_json::to_string(&val) {
+                    let _ = stdin_tx.send(line);
+                }
+            };
+
+            send_rpc(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": 1 }
+            }));
+            send_rpc(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "authenticate",
+                "params": { "methodId": "oauth-personal" }
+            }));
+            if let Some(ref sid) = initial_sid {
+                send_rpc(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/load",
+                    "params": {
+                        "sessionId": sid,
+                        "cwd": cwd_str,
+                        "mcpServers": []
+                    }
+                }));
+            } else {
+                send_rpc(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/new",
+                    "params": {
+                        "cwd": cwd_str,
+                        "mcpServers": []
+                    }
+                }));
+            }
+
+            let mut acp_session_id: Option<String> = None;
+            let mut pending_prompts: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+            let mut next_id: u64 = 10;
+            let mut active_prompt: Option<(u64, std::time::Instant)> = None;
+            let mut tool_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+            let mut seen_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+            let dispatch_prompt = |text: String,
+                                   sid: &str,
+                                   next_id: &mut u64,
+                                   active_prompt: &mut Option<(u64, std::time::Instant)>| {
+                let req_id = *next_id;
+                *next_id += 1;
+                *active_prompt = Some((req_id, std::time::Instant::now()));
+                send_rpc(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{ "type": "text", "text": text }]
+                    }
+                }));
+            };
+
+            loop {
+                tokio::select! {
+                    msg = user_rx.recv() => {
+                        let Some(text) = msg else { break; };
+                        if let Some(ref sid) = acp_session_id {
+                            dispatch_prompt(text, sid, &mut next_id, &mut active_prompt);
+                        } else {
+                            pending_prompts.push_back(text);
+                        }
+                    }
+                    line = stdout_rx.recv() => {
+                        let Some(line) = line else { break; };
+                        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                            continue;
+                        };
+
+                        if let Some(method) = val.get("method").and_then(|v| v.as_str()) {
+                            match method {
+                                "session/update" => {
+                                    if let Some(upd) = val.get("params").and_then(|p| p.get("update")) {
+                                        let kind = upd.get("sessionUpdate").and_then(|v| v.as_str()).unwrap_or("");
+                                        match kind {
+                                            "agent_message_chunk" => {
+                                                if let Some(t) = upd.get("content").and_then(|c| c.get("text")).and_then(|v| v.as_str()) {
+                                                    if !t.is_empty() {
+                                                        let _ = tx_coord.send(AgyEvent::TextDelta(t.to_string()));
+                                                    }
+                                                }
+                                            }
+                                            "agent_thought_chunk" => {
+                                                if let Some(t) = upd.get("content").and_then(|c| c.get("text")).and_then(|v| v.as_str()) {
+                                                    if !t.is_empty() {
+                                                        let _ = tx_coord.send(AgyEvent::ThinkingDelta(t.to_string()));
+                                                    }
+                                                }
+                                            }
+                                            "tool_call" => {
+                                                let call_id = upd.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                                let name = upd.get("name").and_then(|v| v.as_str()).unwrap_or("tool").to_string();
+                                                if !call_id.is_empty() {
+                                                    tool_names.insert(call_id.clone(), name.clone());
+                                                }
+                                                if call_id.is_empty() || seen_tools.insert(call_id) {
+                                                    let input = upd
+                                                        .get("rawInput")
+                                                        .or_else(|| upd.get("args"))
+                                                        .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+                                                        .unwrap_or_default();
+                                                    let _ = tx_coord.send(AgyEvent::ToolUse { name, input });
+                                                }
+                                            }
+                                            "tool_call_update" => {
+                                                let call_id = upd.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("");
+                                                let status = upd.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                                                if status == "completed" || status == "failed" {
+                                                    let name = upd
+                                                        .get("name")
+                                                        .and_then(|v| v.as_str())
+                                                        .map(|s| s.to_string())
+                                                        .or_else(|| tool_names.get(call_id).cloned())
+                                                        .unwrap_or_else(|| "tool".to_string());
+                                                    let output = extract_acp_tool_output(upd);
+                                                    let _ = tx_coord.send(AgyEvent::ToolResult {
+                                                        name,
+                                                        output,
+                                                        is_error: status == "failed",
+                                                    });
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                "session/request_permission" => {
+                                    if let Some(req_id) = val.get("id").cloned() {
+                                        let options = val
+                                            .get("params")
+                                            .and_then(|p| p.get("options"))
+                                            .and_then(|o| o.as_array());
+                                        let chosen = pick_permission_option(options, auto_approve);
+                                        send_rpc(serde_json::json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_id,
+                                            "result": {
+                                                "outcome": {
+                                                    "outcome": "selected",
+                                                    "optionId": chosen
+                                                }
+                                            }
+                                        }));
+                                    }
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
+
+                        let Some(resp_id) = val.get("id").and_then(|v| v.as_u64()) else {
+                            continue;
+                        };
+
+                        if let Some(err_obj) = val.get("error") {
+                            let msg = err_obj
+                                .get("message")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Unknown ACP error")
+                                .to_string();
+                            let _ = tx_coord.send(AgyEvent::Error(msg));
+                            if active_prompt.as_ref().map(|(id, _)| *id) == Some(resp_id) {
+                                active_prompt = None;
+                                let _ = tx_coord.send(AgyEvent::TurnComplete {
+                                    session_id: acp_session_id.clone(),
+                                    usage: None,
+                                });
+                            }
+                            continue;
+                        }
+
+                        if resp_id == 3 {
+                            let sid = val
+                                .get("result")
+                                .and_then(|r| r.get("sessionId"))
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                                .or_else(|| initial_sid.clone());
+                            if let Some(sid) = sid {
+                                acp_session_id = Some(sid.clone());
+                                let _ = tx_coord.send(AgyEvent::SessionInit(sid.clone()));
+
+                                if let Some(ref model) = model_cfg {
+                                    send_rpc(serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": 4,
+                                        "method": "session/set_model",
+                                        "params": {
+                                            "sessionId": sid,
+                                            "modelId": model
+                                        }
+                                    }));
+                                }
+                                send_rpc(serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 5,
+                                    "method": "session/set_config_option",
+                                    "params": {
+                                        "sessionId": sid,
+                                        "configId": "thought_level",
+                                        "value": effort_cfg
+                                    }
+                                }));
+                                let target_mode = if auto_approve {
+                                    "auto"
+                                } else {
+                                    mode_cfg.as_str()
+                                };
+                                if target_mode != "default" {
+                                    send_rpc(serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": 6,
+                                        "method": "session/set_config_option",
+                                        "params": {
+                                            "sessionId": sid,
+                                            "configId": "mode",
+                                            "value": target_mode
+                                        }
+                                    }));
+                                }
+
+                                while let Some(text) = pending_prompts.pop_front() {
+                                    dispatch_prompt(text, &sid, &mut next_id, &mut active_prompt);
+                                }
+                            }
+                        } else if active_prompt.as_ref().map(|(id, _)| *id) == Some(resp_id) {
+                            let (_, started) = active_prompt.take().unwrap();
+                            let duration_seconds = started.elapsed().as_secs_f64();
+                            let usage = val.get("result").and_then(|r| r.get("usage")).map(|u| UsageInfo {
+                                input_tokens: u.get("inputTokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                                output_tokens: u.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                                thinking_tokens: u.get("thoughtTokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                                cache_read_tokens: u.get("cachedReadTokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                                total_tokens: u.get("totalTokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                                duration_seconds,
+                            });
+                            let _ = tx_coord.send(AgyEvent::TurnComplete {
+                                session_id: acp_session_id.clone(),
+                                usage,
+                            });
+                        }
+                    }
                 }
             }
         });
@@ -486,22 +731,14 @@ impl AgySession {
         });
 
         Ok(Self {
-            stdin_tx,
+            stdin_tx: user_tx,
             kill_tx: Some(kill_tx),
         })
     }
 
     pub fn send_user_message(&self, text: &str) -> Result<()> {
-        let payload = serde_json::json!({
-            "event": "user",
-            "message": {
-                "role": "user",
-                "content": text,
-            }
-        });
-        let line = serde_json::to_string(&payload)?;
         self.stdin_tx
-            .send(line)
+            .send(text.to_string())
             .map_err(|_| anyhow::anyhow!("agy session stdin closed"))?;
         Ok(())
     }
@@ -513,220 +750,70 @@ impl AgySession {
     }
 }
 
-fn parse_ndjson_line(line: &str) -> Vec<AgyEvent> {
-    let val: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(_) => return vec![AgyEvent::TextDelta(format!("{line}\n"))],
-    };
-
-    let mut events = Vec::new();
-    let event_name = val
-        .get("event")
-        .or_else(|| val.get("type"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-
-    match event_name {
-        "init" => {
-            if let Some(cid) = val.get("conversation_id").and_then(|v| v.as_str()) {
-                events.push(AgyEvent::SessionInit(cid.to_string()));
+fn extract_acp_tool_output(upd: &Value) -> String {
+    if let Some(raw) = upd.get("rawOutput") {
+        if let Some(s) = raw.as_str() {
+            return s.to_string();
+        }
+        if let Some(obj) = raw.as_object() {
+            if let Some(s) = obj.get("output").and_then(|v| v.as_str()) {
+                return s.to_string();
+            }
+            if let Some(s) = obj.get("content").and_then(|v| v.as_str()) {
+                return s.to_string();
             }
         }
-        "step_update" => {
-            if let Some(su) = val.get("step_update") {
-                let step_type = su.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
-                if let Some(delta) = su.get("text_delta").and_then(|v| v.as_str()) {
-                    if !delta.is_empty() {
-                        if step_type == "thinking" {
-                            events.push(AgyEvent::ThinkingDelta(delta.to_string()));
-                        } else {
-                            events.push(AgyEvent::TextDelta(delta.to_string()));
-                        }
-                    }
-                }
-                if let Some(tool) = su.get("tool_name").and_then(|v| v.as_str()) {
-                    let state = su.get("state").and_then(|v| v.as_str()).unwrap_or("");
-                    let tool_info = su.get("tool_info");
-                    let params = tool_info
-                        .and_then(|ti| ti.get("parameters"))
-                        .map(|p| serde_json::to_string(p).unwrap_or_default())
-                        .unwrap_or_default();
-                    if state == "ACTIVE" {
-                        events.push(AgyEvent::ToolUse {
-                            name: tool.to_string(),
-                            input: params,
-                        });
-                    } else if state == "DONE" {
-                        let output = tool_info
-                            .and_then(|ti| ti.get("output"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let is_error = tool_info
-                            .and_then(|ti| ti.get("is_error"))
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        events.push(AgyEvent::ToolResult {
-                            name: tool.to_string(),
-                            output,
-                            is_error,
-                        });
-                    }
-                }
-            }
-        }
-        "content_block_delta" => {
-            if let Some(delta) = val.get("delta") {
-                let delta_type = delta.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if delta_type == "text_delta" {
-                    if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
-                        events.push(AgyEvent::TextDelta(text.to_string()));
-                    }
-                } else if delta_type == "thinking_delta" {
-                    if let Some(thinking) = delta.get("thinking").and_then(|v| v.as_str()) {
-                        events.push(AgyEvent::ThinkingDelta(thinking.to_string()));
-                    }
-                }
-            }
-        }
-        "assistant" => {
-            if let Some(content) = val
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_array())
-            {
-                for block in content {
-                    let btype = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    match btype {
-                        "text" => {
-                            if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
-                                events.push(AgyEvent::TextDelta(t.to_string()));
-                            }
-                        }
-                        "thinking" => {
-                            if let Some(t) = block.get("thinking").and_then(|v| v.as_str()) {
-                                events.push(AgyEvent::ThinkingDelta(t.to_string()));
-                            }
-                        }
-                        "tool_use" => {
-                            let name = block
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("tool")
-                                .to_string();
-                            let input = block
-                                .get("input")
-                                .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
-                                .unwrap_or_default();
-                            events.push(AgyEvent::ToolUse { name, input });
-                        }
-                        _ => {
-                            if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
-                                if !text.is_empty() {
-                                    events.push(AgyEvent::TextDelta(text.to_string()));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        "user" => {
-            if let Some(content) = val
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_array())
-            {
-                for block in content {
-                    if block.get("type").and_then(|v| v.as_str()) == Some("tool_result") {
-                        let name = block
-                            .get("tool_use_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("tool")
-                            .to_string();
-                        let is_error = block
-                            .get("is_error")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        let output = block
-                            .get("content")
-                            .map(|c| {
-                                if let Some(s) = c.as_str() {
-                                    s.to_string()
-                                } else {
-                                    serde_json::to_string_pretty(c).unwrap_or_default()
-                                }
-                            })
-                            .unwrap_or_default();
-                        events.push(AgyEvent::ToolResult {
-                            name,
-                            output,
-                            is_error,
-                        });
-                    }
-                }
-            }
-        }
-        "result" => {
-            let res_obj = val.get("result");
-            let session_id = val
-                .get("session_id")
-                .or_else(|| val.get("conversation_id"))
-                .or_else(|| res_obj.and_then(|r| r.get("conversation_id")))
+        return serde_json::to_string_pretty(raw).unwrap_or_default();
+    }
+    if let Some(arr) = upd.get("content").and_then(|v| v.as_array()) {
+        let mut parts = Vec::new();
+        for item in arr {
+            if let Some(t) = item
+                .get("content")
+                .and_then(|c| c.get("text"))
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let usage = res_obj.and_then(|r| r.get("usage")).map(|u| UsageInfo {
-                input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                thinking_tokens: u
-                    .get("thinking_tokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0),
-                cache_read_tokens: u
-                    .get("cache_read_tokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0),
-                total_tokens: u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                duration_seconds: res_obj
-                    .and_then(|r| r.get("duration_seconds"))
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0),
-            });
-            if val.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false) {
-                let err = val
-                    .get("result")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Unknown error")
-                    .to_string();
-                events.push(AgyEvent::Error(err));
-            }
-            events.push(AgyEvent::TurnComplete { session_id, usage });
-        }
-        "error" => {
-            let msg = val
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(|v| v.as_str())
-                .or_else(|| val.get("message").and_then(|v| v.as_str()))
-                .unwrap_or("Unknown error")
-                .to_string();
-            events.push(AgyEvent::Error(msg));
-        }
-        _ => {
-            if let Some(text) = val
-                .get("text")
-                .or_else(|| val.get("content"))
-                .or_else(|| val.get("delta").and_then(|d| d.get("text")))
-                .and_then(|v| v.as_str())
+                .or_else(|| item.get("text").and_then(|v| v.as_str()))
             {
-                if !text.is_empty() {
-                    events.push(AgyEvent::TextDelta(text.to_string()));
-                }
+                parts.push(t.to_string());
             }
+        }
+        if !parts.is_empty() {
+            return parts.join("\n");
         }
     }
+    String::new()
+}
 
-    events
+fn pick_permission_option(options: Option<&Vec<Value>>, auto_approve: bool) -> String {
+    let Some(opts) = options else {
+        return if auto_approve {
+            "allow_once".to_string()
+        } else {
+            "reject_once".to_string()
+        };
+    };
+    let preferred: &[&str] = if auto_approve {
+        &["allow_always", "allow_once"]
+    } else {
+        &["reject_once", "reject_always"]
+    };
+    for kind in preferred {
+        if let Some(id) = opts.iter().find_map(|o| {
+            let k = o.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            let id = o.get("optionId").and_then(|v| v.as_str())?;
+            if k == *kind || id == *kind {
+                Some(id.to_string())
+            } else {
+                None
+            }
+        }) {
+            return id;
+        }
+    }
+    opts.first()
+        .and_then(|o| o.get("optionId").and_then(|v| v.as_str()))
+        .unwrap_or("allow_once")
+        .to_string()
 }
 
 pub async fn fetch_models() -> Vec<String> {

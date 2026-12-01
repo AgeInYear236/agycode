@@ -8,6 +8,12 @@ It gives you real-time streaming Markdown, syntax-highlighted diffs and code blo
 
 ---
 
+## Screenshots
+
+![agycode screenshot 1](assets/Screenshot_2026-12-01_20-24-27.jpg)
+
+![agycode screenshot 2](assets/Screenshot_2026-12-01_20-24-34.jpg)
+
 ## Why `agycode`?
 
 - **Focused terminal workflow**: Chat, inspect tool calls, review diffs, and run shell commands (`!git status`) in one place.

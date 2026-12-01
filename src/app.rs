@@ -3,7 +3,8 @@ use crate::account::{
     save_current_account,
 };
 use crate::agy::{
-    AgyConfig, AgyEvent, ConversationSummary, UsageInfo, WorkspaceInfo, load_workspace_info,
+    AgyConfig, AgyEvent, AgySession, ConversationSummary, SessionKey, UsageInfo, WorkspaceInfo,
+    list_profiles, load_workspace_info,
 };
 use crate::commands::{SlashCommand, load_all_commands};
 use serde_json::Value;
@@ -43,6 +44,7 @@ pub enum ModalKind {
     None,
     CommandPalette,
     ModelPicker,
+    ProfilePicker,
     ModePicker,
     EffortPicker,
     SessionPicker,
@@ -63,12 +65,12 @@ pub struct App {
     pub show_sidebar: bool,
     pub show_thinking: bool,
     pub show_tool_outputs: bool,
-    pub mouse_capture: bool,
     pub modal: ModalKind,
     pub modal_index: usize,
     pub slash_index: usize,
     pub mention_index: usize,
     pub available_models: Vec<String>,
+    pub available_profiles: Vec<String>,
     pub conversations: Vec<ConversationSummary>,
     pub project_files: Vec<String>,
     pub commands: Vec<SlashCommand>,
@@ -80,7 +82,8 @@ pub struct App {
     pub status_text: String,
     pub spinner_tick: usize,
     pub should_quit: bool,
-    pub cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    pub agy_session: Option<AgySession>,
+    pub agy_session_key: Option<SessionKey>,
     pub prompt_history: Vec<String>,
     pub history_index: Option<usize>,
     pub history_draft: String,
@@ -117,6 +120,7 @@ impl App {
             loading_quota: false,
         };
         let usage_stats = UsageStats::load();
+        let available_profiles = list_profiles();
         Self {
             config,
             messages: Vec::new(),
@@ -129,7 +133,6 @@ impl App {
             show_sidebar: false,
             show_thinking: false,
             show_tool_outputs: false,
-            mouse_capture: false,
             modal: ModalKind::None,
             modal_index: 0,
             slash_index: 0,
@@ -140,6 +143,7 @@ impl App {
                 "claude-sonnet-4-6".to_string(),
                 "claude-opus-4-6-thinking".to_string(),
             ],
+            available_profiles,
             conversations: Vec::new(),
             project_files,
             commands,
@@ -151,7 +155,8 @@ impl App {
             status_text: "Ready".to_string(),
             spinner_tick: 0,
             should_quit: false,
-            cancel_tx: None,
+            agy_session: None,
+            agy_session_key: None,
             prompt_history: Vec::new(),
             history_index: None,
             history_draft: String::new(),
@@ -169,10 +174,16 @@ impl App {
         }
     }
 
-    pub fn cancel_active(&mut self) {
-        if let Some(tx) = self.cancel_tx.take() {
-            let _ = tx.send(());
+    pub fn reset_agy_session(&mut self) {
+        if let Some(mut sess) = self.agy_session.take() {
+            sess.kill();
         }
+        self.agy_session_key = None;
+    }
+
+    pub fn cancel_active(&mut self) {
+        self.reset_agy_session();
+        self.is_streaming = false;
     }
 
     pub fn insert_char(&mut self, c: char) {
@@ -420,7 +431,6 @@ impl App {
             }
             AgyEvent::TurnComplete { session_id, usage } => {
                 self.is_streaming = false;
-                self.cancel_tx = None;
                 self.status_text = "Ready".to_string();
                 if let Some(sid) = session_id {
                     self.session_id = Some(sid);
@@ -434,13 +444,13 @@ impl App {
             }
             AgyEvent::Error(err) => {
                 self.is_streaming = false;
-                self.cancel_tx = None;
                 self.status_text = "Error".to_string();
                 self.messages.push(ChatItem::Error(err));
                 self.auto_scroll = true;
             }
             AgyEvent::ProcessExited { success, code } => {
-                self.cancel_tx = None;
+                self.agy_session = None;
+                self.agy_session_key = None;
                 if self.is_streaming {
                     self.is_streaming = false;
                     if success {
@@ -455,7 +465,8 @@ impl App {
             }
             AgyEvent::Cancelled => {
                 self.is_streaming = false;
-                self.cancel_tx = None;
+                self.agy_session = None;
+                self.agy_session_key = None;
                 self.status_text = "Cancelled".to_string();
                 self.messages
                     .push(ChatItem::System("Request cancelled.".to_string()));

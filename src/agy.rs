@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
@@ -17,6 +17,8 @@ pub struct AgyConfig {
     pub cwd: PathBuf,
     pub skip_permissions: bool,
     pub proxy: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 impl Default for AgyConfig {
@@ -27,8 +29,9 @@ impl Default for AgyConfig {
             mode: "auto".to_string(),
             effort: "high".to_string(),
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            skip_permissions: false,
+            skip_permissions: true,
             proxy: detect_default_proxy(),
+            profile: Some("opencode".to_string()),
         }
     }
 }
@@ -36,6 +39,8 @@ impl Default for AgyConfig {
 fn detect_default_proxy() -> Option<String> {
     let env_proxy = std::env::var("HTTPS_PROXY")
         .or_else(|_| std::env::var("https_proxy"))
+        .or_else(|_| std::env::var("HTTP_PROXY"))
+        .or_else(|_| std::env::var("http_proxy"))
         .or_else(|_| std::env::var("ALL_PROXY"))
         .or_else(|_| std::env::var("all_proxy"))
         .ok()
@@ -67,8 +72,15 @@ impl AgyConfig {
                     if saved.proxy.is_some() {
                         cfg.proxy = saved.proxy;
                     }
+                    if saved.profile.is_some() {
+                        cfg.profile = saved.profile;
+                    }
                 }
             }
+        }
+        ensure_default_profiles();
+        if let Some(ref prof) = cfg.profile {
+            let _ = apply_profile(prof);
         }
         cfg
     }
@@ -83,6 +95,98 @@ impl AgyConfig {
             }
         }
     }
+}
+
+fn profiles_dir() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    Some(PathBuf::from(home).join(".config/agycode/profiles"))
+}
+
+fn global_gemini_md_path() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    Some(PathBuf::from(home).join(".gemini/GEMINI.md"))
+}
+
+const OPENCODE_PROFILE: &str = "\
+# OpenCode Style Instructions
+- Be concise, direct, and technical. Avoid filler, repetition, and unnecessary preamble.
+- Minimize tool calls and token usage:
+  - Search first with grep_search or find_by_name instead of reading entire directories or large files blindly.
+  - Read only the relevant line ranges when inspecting files.
+  - Batch independent read/search operations in parallel when possible.
+  - Do not re-read files you already have in context unless they changed.
+- Keep edits minimal and consistent with surrounding code style, naming, and patterns.
+- Only run tests/builds needed to verify your changes.
+- Cite exact file paths when referencing code.
+";
+
+const CONCISE_PROFILE: &str = "\
+# Concise Token-Saver Instructions
+- Respond as briefly as possible. No greetings, summaries, or redundant explanations.
+- Use the fewest possible tool calls to complete the task accurately.
+- Never read full files when a targeted grep or line range suffices.
+- Output code or commands directly with minimal commentary.
+";
+
+pub fn ensure_default_profiles() {
+    let Some(dir) = profiles_dir() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+
+    let opencode = dir.join("opencode.md");
+    if !opencode.exists() {
+        let _ = std::fs::write(opencode, OPENCODE_PROFILE);
+    }
+    let concise = dir.join("concise.md");
+    if !concise.exists() {
+        let _ = std::fs::write(concise, CONCISE_PROFILE);
+    }
+    let default = dir.join("default.md");
+    if !default.exists() {
+        let _ = std::fs::write(default, "");
+    }
+}
+
+pub fn list_profiles() -> Vec<String> {
+    ensure_default_profiles();
+    let mut list = Vec::new();
+    if let Some(dir) = profiles_dir() {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        list.push(stem.to_string());
+                    }
+                }
+            }
+        }
+    }
+    list.sort();
+    list
+}
+
+pub fn apply_profile(name: &str) -> Result<()> {
+    ensure_default_profiles();
+    let dir = profiles_dir().context("HOME not set")?;
+    let profile_path = dir.join(format!("{name}.md"));
+    if !profile_path.exists() {
+        anyhow::bail!("Profile `{name}` not found in {}", dir.display());
+    }
+    let content = std::fs::read_to_string(&profile_path)?;
+    let target = global_gemini_md_path().context("HOME not set")?;
+    if content.trim().is_empty() {
+        if target.exists() {
+            let _ = std::fs::remove_file(&target);
+        }
+    } else {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&target, content)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -221,23 +325,54 @@ pub enum AgyEvent {
     Cancelled,
 }
 
-pub struct AgyProcess;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionKey {
+    pub model: Option<String>,
+    pub agent: Option<String>,
+    pub mode: String,
+    pub effort: String,
+    pub skip_permissions: bool,
+    pub proxy: Option<String>,
+    pub profile: Option<String>,
+    pub force_skip_permissions: bool,
+}
 
-impl AgyProcess {
-    pub fn send_turn(
+impl SessionKey {
+    pub fn from_config(config: &AgyConfig, force_skip_permissions: bool) -> Self {
+        Self {
+            model: config.model.clone(),
+            agent: config.agent.clone(),
+            mode: config.mode.clone(),
+            effort: config.effort.clone(),
+            skip_permissions: config.skip_permissions,
+            proxy: config.proxy.clone(),
+            profile: config.profile.clone(),
+            force_skip_permissions,
+        }
+    }
+}
+
+pub struct AgySession {
+    stdin_tx: mpsc::UnboundedSender<String>,
+    kill_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl AgySession {
+    pub fn spawn(
         config: &AgyConfig,
         session_id: Option<&str>,
-        text: &str,
         force_skip_permissions: bool,
         tx: mpsc::UnboundedSender<AgyEvent>,
-    ) -> Result<tokio::sync::oneshot::Sender<()>> {
+    ) -> Result<Self> {
         let mut cmd = Command::new("agy");
-        cmd.arg("--output-format")
+        cmd.arg("--input-format")
+            .arg("stream-json")
+            .arg("--output-format")
             .arg("stream-json")
             .arg("--effort")
             .arg(&config.effort)
             .current_dir(&config.cwd)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -259,18 +394,41 @@ impl AgyProcess {
                 .env("ALL_PROXY", proxy)
                 .env("http_proxy", proxy)
                 .env("https_proxy", proxy)
-                .env("all_proxy", proxy);
+                .env("all_proxy", proxy)
+                .env("NODE_USE_ENV_PROXY", "1")
+                .env("npm_config_proxy", proxy)
+                .env("npm_config_https_proxy", proxy);
         }
         if let Some(sid) = session_id {
             cmd.arg("--conversation").arg(sid);
         }
-        cmd.arg(format!("--print={text}"));
+        cmd.arg("-p").arg("");
 
         let mut child = cmd.spawn().context("Failed to spawn `agy` process")?;
+        let mut stdin = child.stdin.take().context("Failed to open agy stdin")?;
         let stdout = child.stdout.take().context("Failed to open agy stdout")?;
         let stderr = child.stderr.take().context("Failed to open agy stderr")?;
 
-        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
+        let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let tx_in_err = tx.clone();
+        tokio::spawn(async move {
+            while let Some(line) = stdin_rx.recv().await {
+                if let Err(e) = stdin.write_all(line.as_bytes()).await {
+                    let _ = tx_in_err.send(AgyEvent::Error(format!("Failed to write to agy stdin: {e}")));
+                    break;
+                }
+                if let Err(e) = stdin.write_all(b"\n").await {
+                    let _ = tx_in_err.send(AgyEvent::Error(format!("Failed to write newline to agy stdin: {e}")));
+                    break;
+                }
+                if let Err(e) = stdin.flush().await {
+                    let _ = tx_in_err.send(AgyEvent::Error(format!("Failed to flush agy stdin: {e}")));
+                    break;
+                }
+            }
+        });
 
         let tx_out = tx.clone();
         let stdout_task = tokio::spawn(async move {
@@ -317,25 +475,41 @@ impl AgyProcess {
                         }
                     }
                 }
-                res = &mut cancel_rx => {
+                res = &mut kill_rx => {
                     if res.is_ok() {
                         let _ = child.kill().await;
                         let _ = child.wait().await;
                         let _ = tx.send(AgyEvent::Cancelled);
-                    } else {
-                        let _ = stdout_task.await;
-                        if let Ok(st) = child.wait().await {
-                            let _ = tx.send(AgyEvent::ProcessExited {
-                                success: st.success(),
-                                code: st.code(),
-                            });
-                        }
                     }
                 }
             }
         });
 
-        Ok(cancel_tx)
+        Ok(Self {
+            stdin_tx,
+            kill_tx: Some(kill_tx),
+        })
+    }
+
+    pub fn send_user_message(&self, text: &str) -> Result<()> {
+        let payload = serde_json::json!({
+            "event": "user",
+            "message": {
+                "role": "user",
+                "content": text,
+            }
+        });
+        let line = serde_json::to_string(&payload)?;
+        self.stdin_tx
+            .send(line)
+            .map_err(|_| anyhow::anyhow!("agy session stdin closed"))?;
+        Ok(())
+    }
+
+    pub fn kill(&mut self) {
+        if let Some(tx) = self.kill_tx.take() {
+            let _ = tx.send(());
+        }
     }
 }
 

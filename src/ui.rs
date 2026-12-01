@@ -368,10 +368,10 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         let w = area.width.max(1);
         for line in &mut lines {
             let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-            let line_h = {
-                let lw = line.width() as u16;
-                if lw == 0 { 1 } else { lw.div_ceil(w) }
-            };
+            let line_h = Paragraph::new(Text::from(vec![line.clone()]))
+                .wrap(Wrap { trim: false })
+                .line_count(w)
+                .min(u16::MAX as usize) as u16;
             if plain.to_lowercase().contains(&q_lower) {
                 match_lines.push(cur_y);
                 *line = highlight_line_matches(line, &q_lower);
@@ -380,7 +380,10 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
-    let total_lines = wrapped_line_count(&lines, area.width);
+    let paragraph = Paragraph::new(Text::from(lines))
+        .style(Style::default().bg(BG_DARK))
+        .wrap(Wrap { trim: false });
+    let total_lines = paragraph.line_count(area.width).min(u16::MAX as usize) as u16;
     app.max_scroll = total_lines.saturating_sub(area.height);
     if app.search_scroll_to_match && !match_lines.is_empty() {
         app.search_match_idx %= match_lines.len();
@@ -393,12 +396,7 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         app.scroll_offset = app.scroll_offset.min(app.max_scroll);
     }
 
-    let paragraph = Paragraph::new(Text::from(lines))
-        .style(Style::default().bg(BG_DARK))
-        .wrap(Wrap { trim: false })
-        .scroll((app.scroll_offset, 0));
-
-    frame.render_widget(paragraph, area);
+    frame.render_widget(paragraph.scroll((app.scroll_offset, 0)), area);
 }
 
 fn render_markdown_lines(text: &str) -> Vec<Line<'static>> {
@@ -751,22 +749,10 @@ fn highlight_line_matches(line: &Line<'static>, q_lower: &str) -> Line<'static> 
     Line::from(new_spans)
 }
 
-fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> u16 {
-    if width == 0 {
-        return lines.len() as u16;
-    }
-    lines
-        .iter()
-        .map(|l| {
-            let w = l.width() as u16;
-            if w == 0 { 1 } else { w.div_ceil(width) }
-        })
-        .sum()
-}
-
 fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     let sid = app.session_id.as_deref().unwrap_or("new");
     let model = app.config.model.as_deref().unwrap_or("default");
+    let profile = app.config.profile.as_deref().unwrap_or("default");
     let agent = app.config.agent.as_deref().unwrap_or("default");
     let perms = if app.config.skip_permissions {
         "skip-all"
@@ -791,6 +777,10 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         Line::from(vec![
             Span::styled("model:  ", Style::default().fg(MUTED)),
             Span::styled(model, Style::default().fg(CYAN)),
+        ]),
+        Line::from(vec![
+            Span::styled("profile:", Style::default().fg(MUTED)),
+            Span::styled(format!(" {profile}"), Style::default().fg(GREEN)),
         ]),
         Line::from(vec![
             Span::styled("agent:  ", Style::default().fg(MUTED)),
@@ -1121,6 +1111,7 @@ fn draw_modal(frame: &mut Frame, app: &App, area: Rect) {
             " Commands ",
             vec![
                 "Switch Model".to_string(),
+                "Switch Profile (opencode / concise / default)".to_string(),
                 "Switch Mode (default / auto / accept-edits / plan)".to_string(),
                 "Switch Effort (low / medium / high / xhigh / max)".to_string(),
                 "Resume Session".to_string(),
@@ -1132,6 +1123,7 @@ fn draw_modal(frame: &mut Frame, app: &App, area: Rect) {
             ],
         ),
         ModalKind::ModelPicker => (" Select Model ", app.available_models.clone()),
+        ModalKind::ProfilePicker => (" Select Profile ", app.available_profiles.clone()),
         ModalKind::ModePicker => (
             " Select Mode ",
             vec![

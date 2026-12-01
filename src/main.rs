@@ -10,16 +10,13 @@ use account::{
 };
 
 use agy::{
-    AgyConfig, AgyEvent, AgyProcess, ConversationSummary, add_permission_rule,
-    fetch_conversations, fetch_models,
+    AgyConfig, AgyEvent, AgySession, ConversationSummary, SessionKey, add_permission_rule,
+    apply_profile, fetch_conversations, fetch_models, list_profiles,
 };
 use anyhow::Result;
 use app::{App, ChatItem, ModalKind, ToolStatus};
 use crossterm::{
-    event::{
-        DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent,
-        KeyModifiers, MouseEventKind,
-    },
+    event::{Event, EventStream, KeyCode, KeyEvent, KeyModifiers},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -41,11 +38,7 @@ async fn main() -> Result<()> {
     let res = run_app(&mut terminal).await;
 
     disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
 
     if let Err(err) = res {
@@ -99,26 +92,8 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Resul
                 }
             }
             Some(Ok(event)) = reader.next() => {
-                match event {
-                    Event::Key(key) => {
-                        handle_key(&mut app, key, &agy_tx, &conv_tx, &quota_tx).await;
-                    }
-                    Event::Mouse(mouse) => {
-                        match mouse.kind {
-                            MouseEventKind::ScrollUp => {
-                                app.auto_scroll = false;
-                                app.scroll_offset = app.scroll_offset.saturating_sub(3);
-                            }
-                            MouseEventKind::ScrollDown => {
-                                app.scroll_offset = (app.scroll_offset + 3).min(app.max_scroll);
-                                if app.scroll_offset >= app.max_scroll {
-                                    app.auto_scroll = true;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ => {}
+                if let Event::Key(key) = event {
+                    handle_key(&mut app, key, &agy_tx, &conv_tx, &quota_tx).await;
                 }
             }
             Some(ev) = agy_rx.recv() => {
@@ -183,7 +158,10 @@ fn run_interactive_agy_login(
             .env("ALL_PROXY", p)
             .env("http_proxy", p)
             .env("https_proxy", p)
-            .env("all_proxy", p);
+            .env("all_proxy", p)
+            .env("NODE_USE_ENV_PROXY", "1")
+            .env("npm_config_proxy", p)
+            .env("npm_config_https_proxy", p);
     }
     let _ = cmd.status();
 
@@ -287,7 +265,7 @@ async fn handle_key(
             app.scroll_offset = 0;
             app.max_scroll = 0;
         }
-        (KeyModifiers::ALT, KeyCode::Enter) => {
+        (KeyModifiers::ALT, KeyCode::Enter) | (KeyModifiers::SHIFT, KeyCode::Enter) => {
             app.insert_char('\n');
         }
         (_, KeyCode::Up) if slash_active => {
@@ -326,11 +304,51 @@ async fn handle_key(
                 app.apply_mention(path);
             }
         }
+        (KeyModifiers::CONTROL, KeyCode::Char('u')) => {
+            app.auto_scroll = false;
+            app.scroll_offset = app.scroll_offset.saturating_sub(12);
+        }
+        (KeyModifiers::CONTROL, KeyCode::Char('d')) => {
+            app.scroll_offset = app.scroll_offset.saturating_add(12).min(app.max_scroll);
+            if app.scroll_offset >= app.max_scroll {
+                app.auto_scroll = true;
+            }
+        }
+        (KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT, KeyCode::Up) => {
+            app.auto_scroll = false;
+            app.scroll_offset = app.scroll_offset.saturating_sub(3);
+        }
+        (KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT, KeyCode::Down) => {
+            app.scroll_offset = app.scroll_offset.saturating_add(3).min(app.max_scroll);
+            if app.scroll_offset >= app.max_scroll {
+                app.auto_scroll = true;
+            }
+        }
+        (KeyModifiers::CONTROL, KeyCode::Home) => {
+            app.auto_scroll = false;
+            app.scroll_offset = 0;
+        }
+        (KeyModifiers::CONTROL, KeyCode::End) => {
+            app.scroll_offset = app.max_scroll;
+            app.auto_scroll = true;
+        }
         (_, KeyCode::Up) => {
-            app.history_prev();
+            if app.prompt_history.is_empty() {
+                app.auto_scroll = false;
+                app.scroll_offset = app.scroll_offset.saturating_sub(3);
+            } else {
+                app.history_prev();
+            }
         }
         (_, KeyCode::Down) => {
-            app.history_next();
+            if app.prompt_history.is_empty() {
+                app.scroll_offset = app.scroll_offset.saturating_add(3).min(app.max_scroll);
+                if app.scroll_offset >= app.max_scroll {
+                    app.auto_scroll = true;
+                }
+            } else {
+                app.history_next();
+            }
         }
         (_, KeyCode::Enter) => {
             let text = app.take_input();
@@ -366,10 +384,10 @@ async fn handle_key(
         (_, KeyCode::End) => app.move_cursor_end(),
         (_, KeyCode::PageUp) => {
             app.auto_scroll = false;
-            app.scroll_offset = app.scroll_offset.saturating_sub(5);
+            app.scroll_offset = app.scroll_offset.saturating_sub(8);
         }
         (_, KeyCode::PageDown) => {
-            app.scroll_offset = app.scroll_offset.saturating_add(5).min(app.max_scroll);
+            app.scroll_offset = app.scroll_offset.saturating_add(8).min(app.max_scroll);
             if app.scroll_offset >= app.max_scroll {
                 app.auto_scroll = true;
             }
@@ -389,31 +407,74 @@ fn start_agy_turn(
     app.is_streaming = true;
     app.status_text = "Thinking...".to_string();
 
-    match AgyProcess::send_turn(
-        &app.config,
-        app.session_id.as_deref(),
-        text,
-        force_skip_permissions,
-        agy_tx.clone(),
-    ) {
-        Ok(cancel_tx) => {
-            app.cancel_tx = Some(cancel_tx);
+    let desired_key = SessionKey::from_config(&app.config, force_skip_permissions);
+    if app.agy_session.is_none() || app.agy_session_key.as_ref() != Some(&desired_key) {
+        app.reset_agy_session();
+        match AgySession::spawn(
+            &app.config,
+            app.session_id.as_deref(),
+            force_skip_permissions,
+            agy_tx.clone(),
+        ) {
+            Ok(sess) => {
+                app.agy_session = Some(sess);
+                app.agy_session_key = Some(desired_key.clone());
+            }
+            Err(e) => {
+                app.messages.push(ChatItem::Error(format!("Send failed: {e}")));
+                app.is_streaming = false;
+                app.status_text = "Error".to_string();
+                return;
+            }
         }
-        Err(e) => {
-            app.messages.push(ChatItem::Error(format!("Send failed: {e}")));
-            app.is_streaming = false;
-            app.status_text = "Error".to_string();
+    }
+
+    if let Some(ref sess) = app.agy_session {
+        if let Err(e) = sess.send_user_message(text) {
+            // Process may have exited; respawn once
+            app.reset_agy_session();
+            match AgySession::spawn(
+                &app.config,
+                app.session_id.as_deref(),
+                force_skip_permissions,
+                agy_tx.clone(),
+            ) {
+                Ok(new_sess) => {
+                    if let Err(e2) = new_sess.send_user_message(text) {
+                        app.messages.push(ChatItem::Error(format!("Send failed: {e2}")));
+                        app.is_streaming = false;
+                        app.status_text = "Error".to_string();
+                        return;
+                    }
+                    app.agy_session = Some(new_sess);
+                    app.agy_session_key = Some(desired_key);
+                }
+                Err(_) => {
+                    app.messages.push(ChatItem::Error(format!("Send failed: {e}")));
+                    app.is_streaming = false;
+                    app.status_text = "Error".to_string();
+                }
+            }
         }
     }
 }
 
 fn run_direct_shell(app: &mut App, cmd_str: &str) {
     app.messages.push(ChatItem::User(format!("!{cmd_str}")));
-    match StdCommand::new("bash")
-        .args(["-lc", cmd_str])
-        .current_dir(&app.config.cwd)
-        .output()
-    {
+    let mut cmd = StdCommand::new("bash");
+    cmd.args(["-lc", cmd_str]).current_dir(&app.config.cwd);
+    if let Some(ref p) = app.config.proxy {
+        cmd.env("HTTP_PROXY", p)
+            .env("HTTPS_PROXY", p)
+            .env("ALL_PROXY", p)
+            .env("http_proxy", p)
+            .env("https_proxy", p)
+            .env("all_proxy", p)
+            .env("NODE_USE_ENV_PROXY", "1")
+            .env("npm_config_proxy", p)
+            .env("npm_config_https_proxy", p);
+    }
+    match cmd.output() {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -468,7 +529,6 @@ fn handle_local_command(
         }
         "/new" => {
             app.cancel_active();
-            app.is_streaming = false;
             app.messages.clear();
             app.session_id = None;
             app.last_usage = None;
@@ -483,6 +543,7 @@ fn handle_local_command(
         }
         "/resume" => {
             if let Some(id) = arg {
+                app.reset_agy_session();
                 app.session_id = Some(id.to_string());
                 app.messages
                     .push(ChatItem::System(format!("Resumed session {id}")));
@@ -498,8 +559,9 @@ fn handle_local_command(
             true
         }
         "/continue" => {
-            if let Some(first) = app.conversations.first() {
-                app.session_id = Some(first.id.clone());
+            if let Some(first) = app.conversations.first().cloned() {
+                app.reset_agy_session();
+                app.session_id = Some(first.id);
                 app.messages.push(ChatItem::System(format!(
                     "Continuing session: {}",
                     first.label
@@ -515,19 +577,29 @@ fn handle_local_command(
             app.show_sidebar = !app.show_sidebar;
             true
         }
-        "/mouse" => {
-            app.mouse_capture = !app.mouse_capture;
-            let mut stdout = io::stdout();
-            if app.mouse_capture {
-                let _ = execute!(stdout, EnableMouseCapture);
-                app.messages.push(ChatItem::System(
-                    "Mouse scroll capture enabled (hold Shift to select text).".to_string(),
-                ));
+        "/profile" => {
+            app.available_profiles = list_profiles();
+            if let Some(name) = arg {
+                match apply_profile(name) {
+                    Ok(()) => {
+                        app.config.profile = Some(name.to_string());
+                        app.config.save();
+                        app.reset_agy_session();
+                        app.messages
+                            .push(ChatItem::System(format!("Switched profile to `{name}`")));
+                    }
+                    Err(e) => {
+                        app.messages.push(ChatItem::Error(format!("{e}")));
+                    }
+                }
             } else {
-                let _ = execute!(stdout, DisableMouseCapture);
-                app.messages.push(ChatItem::System(
-                    "Mouse scroll capture disabled (normal text selection enabled).".to_string(),
-                ));
+                app.modal = ModalKind::ProfilePicker;
+                app.modal_index = app
+                    .config
+                    .profile
+                    .as_deref()
+                    .and_then(|cur| app.available_profiles.iter().position(|p| p == cur))
+                    .unwrap_or(0);
             }
             true
         }
@@ -535,6 +607,7 @@ fn handle_local_command(
             if let Some(m) = arg {
                 app.config.model = Some(m.to_string());
                 app.config.save();
+                app.reset_agy_session();
                 app.messages
                     .push(ChatItem::System(format!("Switched model to {m}")));
             } else {
@@ -548,6 +621,7 @@ fn handle_local_command(
                 if ["default", "auto", "accept-edits", "plan"].contains(&m) {
                     app.config.mode = m.to_string();
                     app.config.save();
+                    app.reset_agy_session();
                     app.messages
                         .push(ChatItem::System(format!("Switched mode to {m}")));
                 } else {
@@ -566,6 +640,7 @@ fn handle_local_command(
                 if ["low", "medium", "high", "xhigh", "max"].contains(&e) {
                     app.config.effort = e.to_string();
                     app.config.save();
+                    app.reset_agy_session();
                     app.messages
                         .push(ChatItem::System(format!("Switched effort to {e}")));
                 } else {
@@ -584,11 +659,13 @@ fn handle_local_command(
                 if a == "default" || a == "none" {
                     app.config.agent = None;
                     app.config.save();
+                    app.reset_agy_session();
                     app.messages
                         .push(ChatItem::System("Cleared custom agent.".to_string()));
                 } else {
                     app.config.agent = Some(a.to_string());
                     app.config.save();
+                    app.reset_agy_session();
                     app.messages
                         .push(ChatItem::System(format!("Switched agent to {a}")));
                 }
@@ -603,6 +680,7 @@ fn handle_local_command(
         "/permissions" => {
             app.config.skip_permissions = !app.config.skip_permissions;
             app.config.save();
+            app.reset_agy_session();
             let state = if app.config.skip_permissions {
                 "skip-permissions (auto-approve all tools)"
             } else {
@@ -618,12 +696,14 @@ fn handle_local_command(
                     app.config.proxy = None;
                     app.proxy_input.clear();
                     app.config.save();
+                    app.reset_agy_session();
                     app.messages
                         .push(ChatItem::System("Proxy cleared.".to_string()));
                 } else {
                     app.config.proxy = Some(p.to_string());
                     app.proxy_input = p.to_string();
                     app.config.save();
+                    app.reset_agy_session();
                     app.messages
                         .push(ChatItem::System(format!("Proxy set to {p}")));
                 }
@@ -724,6 +804,7 @@ fn handle_local_command(
         "/status" => {
             let sid = app.session_id.as_deref().unwrap_or("new");
             let model = app.config.model.as_deref().unwrap_or("default");
+            let profile = app.config.profile.as_deref().unwrap_or("default");
             let agent = app.config.agent.as_deref().unwrap_or("default");
             let perms = if app.config.skip_permissions {
                 "skip-all"
@@ -732,7 +813,7 @@ fn handle_local_command(
             };
             let proxy = app.config.proxy.as_deref().unwrap_or("none");
             let info = format!(
-                "session: {sid}\nmodel:   {model}\nagent:   {agent}\nmode:    {}\neffort:  {}\nperms:   {perms}\nproxy:   {proxy}\ntokens:  {}\ncwd:     {}",
+                "session: {sid}\nmodel:   {model}\nprofile: {profile}\nagent:   {agent}\nmode:    {}\neffort:  {}\nperms:   {perms}\nproxy:   {proxy}\ntokens:  {}\ncwd:     {}",
                 app.config.mode,
                 app.config.effort,
                 app.total_tokens,
@@ -749,7 +830,7 @@ fn handle_local_command(
                 .map(|c| format!("{} — {}", c.name, c.description))
                 .collect::<Vec<_>>()
                 .join("\n");
-            let keys = "\nShortcuts: !cmd shell | Ctrl+P palette | Ctrl+B sidebar | Ctrl+T thinking | Ctrl+O tool output | Ctrl+L clear | @ file | Alt+Enter newline | Esc cancel | PageUp/Down scroll | Ctrl+C quit";
+            let keys = "\nShortcuts: !cmd shell | Ctrl+P palette | Ctrl+B sidebar | Ctrl+T thinking | Ctrl+O tool output | Ctrl+L clear | @ file | Alt+Enter newline | Esc cancel | PageUp/Down, Ctrl+U/D, Shift+↑/↓ scroll | Ctrl+C quit";
             app.messages.push(ChatItem::System(format!("{list}{keys}")));
             app.auto_scroll = true;
             true
@@ -824,6 +905,7 @@ fn handle_modal_key(
                             app.account.active_email = read_active_email();
                             app.account.auth_method = read_auth_method();
                             app.account.saved_accounts = list_saved_accounts();
+                            app.reset_agy_session();
                             app.session_id = None;
                             app.messages.push(ChatItem::System(format!(
                                 "Switched account to {email} (started fresh session)"
@@ -871,6 +953,7 @@ fn handle_modal_key(
                         .push(ChatItem::System(format!("Proxy set to {val}")));
                 }
                 app.config.save();
+                app.reset_agy_session();
                 app.modal = ModalKind::None;
             }
             KeyCode::Char(c) => {
@@ -882,8 +965,9 @@ fn handle_modal_key(
     }
 
     let max_len = match app.modal {
-        ModalKind::CommandPalette => 9,
+        ModalKind::CommandPalette => 10,
         ModalKind::ModelPicker => app.available_models.len().max(1),
+        ModalKind::ProfilePicker => app.available_profiles.len().max(1),
         ModalKind::ModePicker => 4,
         ModalKind::EffortPicker => 5,
         ModalKind::SessionPicker => app.conversations.len().max(1),
@@ -911,18 +995,28 @@ fn handle_modal_key(
                     app.modal_index = 0;
                 }
                 1 => {
+                    app.available_profiles = list_profiles();
+                    app.modal = ModalKind::ProfilePicker;
+                    app.modal_index = app
+                        .config
+                        .profile
+                        .as_deref()
+                        .and_then(|cur| app.available_profiles.iter().position(|p| p == cur))
+                        .unwrap_or(0);
+                }
+                2 => {
                     app.modal = ModalKind::ModePicker;
                     app.modal_index = 0;
                 }
-                2 => {
+                3 => {
                     app.modal = ModalKind::EffortPicker;
                     app.modal_index = 0;
                 }
-                3 => {
+                4 => {
                     app.modal = ModalKind::SessionPicker;
                     app.modal_index = 0;
                 }
-                4 => {
+                5 => {
                     app.account.active_email = read_active_email();
                     app.account.auth_method = read_auth_method();
                     app.account.saved_accounts = list_saved_accounts();
@@ -930,14 +1024,15 @@ fn handle_modal_key(
                     app.modal_index = 0;
                     spawn_quota_refresh(app, quota_tx);
                 }
-                5 => {
+                6 => {
                     app.proxy_input = app.config.proxy.clone().unwrap_or_default();
                     app.modal = ModalKind::ProxyEditor;
                     app.modal_index = 0;
                 }
-                6 => {
+                7 => {
                     app.config.skip_permissions = !app.config.skip_permissions;
                     app.config.save();
+                    app.reset_agy_session();
                     let state = if app.config.skip_permissions {
                         "enabled"
                     } else {
@@ -948,11 +1043,11 @@ fn handle_modal_key(
                     )));
                     app.modal = ModalKind::None;
                 }
-                7 => {
+                8 => {
                     app.show_sidebar = !app.show_sidebar;
                     app.modal = ModalKind::None;
                 }
-                8 => {
+                9 => {
                     app.messages.clear();
                     app.scroll_offset = 0;
                     app.max_scroll = 0;
@@ -964,8 +1059,26 @@ fn handle_modal_key(
                 if let Some(m) = app.available_models.get(app.modal_index).cloned() {
                     app.config.model = Some(m.clone());
                     app.config.save();
+                    app.reset_agy_session();
                     app.messages
                         .push(ChatItem::System(format!("Switched model to {m}")));
+                }
+                app.modal = ModalKind::None;
+            }
+            ModalKind::ProfilePicker => {
+                if let Some(name) = app.available_profiles.get(app.modal_index).cloned() {
+                    match apply_profile(&name) {
+                        Ok(()) => {
+                            app.config.profile = Some(name.clone());
+                            app.config.save();
+                            app.reset_agy_session();
+                            app.messages
+                                .push(ChatItem::System(format!("Switched profile to `{name}`")));
+                        }
+                        Err(e) => {
+                            app.messages.push(ChatItem::Error(format!("{e}")));
+                        }
+                    }
                 }
                 app.modal = ModalKind::None;
             }
@@ -974,6 +1087,7 @@ fn handle_modal_key(
                 if let Some(&mode) = modes.get(app.modal_index) {
                     app.config.mode = mode.to_string();
                     app.config.save();
+                    app.reset_agy_session();
                     app.messages
                         .push(ChatItem::System(format!("Switched mode to {mode}")));
                 }
@@ -984,6 +1098,7 @@ fn handle_modal_key(
                 if let Some(&effort) = efforts.get(app.modal_index) {
                     app.config.effort = effort.to_string();
                     app.config.save();
+                    app.reset_agy_session();
                     app.messages
                         .push(ChatItem::System(format!("Switched effort to {effort}")));
                 }
@@ -991,6 +1106,7 @@ fn handle_modal_key(
             }
             ModalKind::SessionPicker => {
                 if let Some(conv) = app.conversations.get(app.modal_index).cloned() {
+                    app.reset_agy_session();
                     app.session_id = Some(conv.id);
                     app.messages.push(ChatItem::System(format!(
                         "Resumed session: {}",
